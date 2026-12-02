@@ -1,0 +1,151 @@
+package com.example.order.service;
+
+import com.example.order.client.InventoryClient;
+import com.example.order.dto.OrderRequest;
+import com.example.order.dto.OrderResponse;
+import com.example.order.dto.PaymentRequestedEvent;
+import com.example.order.entity.Order;
+import com.example.order.enums.PaymentStatus;
+import com.example.order.exception.InvalidOrderEventException;
+import com.example.order.exception.OrderNotFoundException;
+import com.example.order.kafka.PaymentProducer;
+import com.example.order.repository.OrderRepository;
+import java.math.BigDecimal;
+import java.time.Instant;
+import java.util.List;
+import java.util.Optional;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+@Slf4j
+@Service
+@RequiredArgsConstructor
+public class OrderService {
+
+    private final OrderRepository orderRepository;
+    private final InventoryClient inventoryClient;
+    private final PaymentProducer paymentProducer;
+
+    /**
+     * Not transactional on purpose: the inventory call must not run inside a database transaction,
+     * and the order is committed before the payment request is published.
+     */
+    public void processOrderRequest(OrderRequest request) {
+        validateTotalAmount(request);
+
+        Optional<Order> existingOrder = orderRepository.findByCheckoutId(request.checkoutId());
+        if (existingOrder.isPresent()) {
+            handleDuplicateCheckout(existingOrder.get());
+            return;
+        }
+
+        String reservationId = inventoryClient.reserveStock(request.checkoutId(), toStockLines(request));
+
+        Order order = toNewOrder(request, reservationId);
+        try {
+            order = orderRepository.save(order);
+        } catch (DataIntegrityViolationException ex) {
+            // A concurrent delivery of the same checkout won the unique constraint on checkout_id.
+            log.warn("checkoutId={} was persisted by a concurrent delivery; skipping", request.checkoutId());
+            return;
+        }
+
+        log.info("Created orderId={} for checkoutId={} totalAmount={}",
+                order.getId(), order.getCheckoutId(), order.getTotalAmount());
+        publishPaymentRequest(order);
+    }
+
+    @Transactional
+    public void applyPaymentResult(Long orderId, PaymentStatus paymentResult) {
+        if (paymentResult == PaymentStatus.PENDING) {
+            throw new InvalidOrderEventException("Payment result must be SUCCEEDED or FAILED, got PENDING");
+        }
+
+        Order order = orderRepository.findById(orderId)
+                .orElseThrow(() -> new OrderNotFoundException("Order not found: " + orderId));
+
+        if (order.getPaymentStatus() == paymentResult) {
+            log.info("Duplicate payment result {} for orderId={} ignored", paymentResult, orderId);
+            return;
+        }
+
+        if (paymentResult == PaymentStatus.SUCCEEDED) {
+            order.markPaymentSucceeded();
+        } else {
+            order.markPaymentFailed();
+        }
+        log.info("Order orderId={} updated: orderStatus={} paymentStatus={}",
+                orderId, order.getOrderStatus(), order.getPaymentStatus());
+    }
+
+    @Transactional(readOnly = true)
+    public OrderResponse getOrder(Long orderId) {
+        return orderRepository.findWithItemsById(orderId)
+                .map(OrderResponse::from)
+                .orElseThrow(() -> new OrderNotFoundException("Order not found: " + orderId));
+    }
+
+    @Transactional(readOnly = true)
+    public List<OrderResponse> getOrdersForUser(String userId) {
+        return orderRepository.findByUserIdOrderByCreatedAtDesc(userId).stream()
+                .map(OrderResponse::from)
+                .toList();
+    }
+
+    private void handleDuplicateCheckout(Order existingOrder) {
+        if (existingOrder.isAwaitingPayment()) {
+            // The earlier delivery persisted the order but may have failed to publish the payment request.
+            log.warn("Duplicate OrderRequested for checkoutId={}; republishing payment request for orderId={}",
+                    existingOrder.getCheckoutId(), existingOrder.getId());
+            publishPaymentRequest(existingOrder);
+        } else {
+            log.info("Duplicate OrderRequested for checkoutId={} ignored; orderId={} is already {}",
+                    existingOrder.getCheckoutId(), existingOrder.getId(), existingOrder.getOrderStatus());
+        }
+    }
+
+    private void publishPaymentRequest(Order order) {
+        paymentProducer.publishPaymentRequested(new PaymentRequestedEvent(
+                order.getId(),
+                order.getCheckoutId(),
+                order.getUserId(),
+                order.getTotalAmount(),
+                order.getCustomerEmail(),
+                Instant.now()));
+    }
+
+    private void validateTotalAmount(OrderRequest request) {
+        BigDecimal itemsTotal = request.items().stream()
+                .map(item -> item.unitPrice().multiply(BigDecimal.valueOf(item.quantity())))
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
+        if (itemsTotal.compareTo(request.totalAmount()) != 0) {
+            throw new InvalidOrderEventException(
+                    "totalAmount %s does not match item total %s for checkoutId=%s"
+                            .formatted(request.totalAmount(), itemsTotal, request.checkoutId()));
+        }
+    }
+
+    private List<InventoryClient.StockLine> toStockLines(OrderRequest request) {
+        return request.items().stream()
+                .map(item -> new InventoryClient.StockLine(item.productId(), item.quantity()))
+                .toList();
+    }
+
+    private Order toNewOrder(OrderRequest request, String reservationId) {
+        Order order = Order.builder()
+                .checkoutId(request.checkoutId())
+                .userId(request.userId())
+                .customerName(request.customerName())
+                .customerEmail(request.customerEmail())
+                .customerPhone(request.customerPhone())
+                .shippingAddress(request.shippingAddress().toEntity())
+                .inventoryReservationId(reservationId)
+                .build();
+        request.items().forEach(item ->
+                order.addItem(item.productId(), item.productName(), item.quantity(), item.unitPrice()));
+        return order;
+    }
+}
