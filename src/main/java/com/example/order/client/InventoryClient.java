@@ -38,6 +38,17 @@ public class InventoryClient {
         return response.reservationId();
     }
 
+    public void releaseReservation(String reservationId) {
+        try {
+            inventoryRestClient.post()
+                    .uri(RESERVATIONS_PATH + "/{reservationId}/release", reservationId)
+                    .retrieve()
+                    .toBodilessEntity();
+        } catch (RestClientException ex) {
+            throw new InventoryServiceException("Inventory release failed for reservationId=" + reservationId, ex);
+        }
+    }
+
     public record StockLine(String productId, int quantity) {
     }
 

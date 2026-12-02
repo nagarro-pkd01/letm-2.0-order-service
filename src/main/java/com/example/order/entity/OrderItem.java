@@ -31,7 +31,7 @@ public class OrderItem {
     @Column(name = "product_id", nullable = false, length = 100)
     private String productId;
 
-    @Column(name = "product_name", nullable = false, length = 255)
+    @Column(name = "product_name", length = 255)
     private String productName;
 
     @Column(nullable = false)

@@ -1,7 +1,8 @@
 package com.example.order.enums;
 
 public enum OrderStatus {
-    PENDING_PAYMENT,
+    PENDING,
+    PAYMENT_PENDING,
     CONFIRMED,
     CANCELLED
 }

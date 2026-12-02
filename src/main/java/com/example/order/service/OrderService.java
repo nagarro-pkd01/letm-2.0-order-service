@@ -1,11 +1,14 @@
 package com.example.order.service;
 
 import com.example.order.client.InventoryClient;
+import com.example.order.dto.CreateOrderRequest;
 import com.example.order.dto.OrderRequest;
 import com.example.order.dto.OrderResponse;
 import com.example.order.dto.PaymentRequestedEvent;
 import com.example.order.entity.Order;
+import com.example.order.enums.OrderStatus;
 import com.example.order.enums.PaymentStatus;
+import com.example.order.exception.IllegalOrderStateTransitionException;
 import com.example.order.exception.InvalidOrderEventException;
 import com.example.order.exception.OrderNotFoundException;
 import com.example.order.kafka.PaymentProducer;
@@ -14,11 +17,13 @@ import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
+import java.util.UUID;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 @Slf4j
 @Service
@@ -28,6 +33,7 @@ public class OrderService {
     private final OrderRepository orderRepository;
     private final InventoryClient inventoryClient;
     private final PaymentProducer paymentProducer;
+    private final TransactionTemplate transactionTemplate;
 
     /**
      * Not transactional on purpose: the inventory call must not run inside a database transaction,
@@ -81,18 +87,47 @@ public class OrderService {
                 orderId, order.getOrderStatus(), order.getPaymentStatus());
     }
 
-    @Transactional(readOnly = true)
-    public OrderResponse getOrder(Long orderId) {
-        return orderRepository.findWithItemsById(orderId)
-                .map(OrderResponse::from)
-                .orElseThrow(() -> new OrderNotFoundException("Order not found: " + orderId));
+    /**
+     * Creates an order from the REST API in PENDING status. No inventory reservation is made here.
+     */
+    @Transactional
+    public OrderResponse createOrder(CreateOrderRequest request) {
+        Order order = Order.builder()
+                .checkoutId(UUID.randomUUID().toString())
+                .customerId(request.customerId())
+                .build();
+        request.items().forEach(item ->
+                order.addItem(item.productId(), null, item.quantity(), item.unitPrice()));
+
+        Order saved = orderRepository.save(order);
+        log.info("Created PENDING orderId={} for customerId={} totalAmount={}",
+                saved.getId(), saved.getCustomerId(), saved.getTotalAmount());
+        return OrderResponse.from(saved);
     }
 
-    @Transactional(readOnly = true)
-    public List<OrderResponse> getOrdersForUser(String userId) {
-        return orderRepository.findByUserIdOrderByCreatedAtDesc(userId).stream()
-                .map(OrderResponse::from)
-                .toList();
+    /**
+     * Customer cancellation. The inventory reservation is released outside any database transaction, and the
+     * order is cancelled only after that succeeds. If the release fails, the order stays PAYMENT_PENDING.
+     */
+    public OrderResponse cancelOrder(Long orderId) {
+        Order snapshot = orderRepository.findById(orderId)
+                .orElseThrow(() -> new OrderNotFoundException("Order not found: " + orderId));
+
+        if (snapshot.getOrderStatus() == OrderStatus.CANCELLED) {
+            throw new IllegalOrderStateTransitionException("Order " + orderId + " is already cancelled");
+        }
+        if (snapshot.getOrderStatus() == OrderStatus.PAYMENT_PENDING) {
+            inventoryClient.releaseReservation(snapshot.getInventoryReservationId());
+        }
+
+        // Re-read and re-check inside the transaction so a concurrent state change is rejected, not overwritten.
+        return transactionTemplate.execute(status -> {
+            Order order = orderRepository.findWithItemsById(orderId)
+                    .orElseThrow(() -> new OrderNotFoundException("Order not found: " + orderId));
+            order.cancelByCustomer();
+            log.info("Order orderId={} cancelled by customer", orderId);
+            return OrderResponse.from(order);
+        });
     }
 
     private void handleDuplicateCheckout(Order existingOrder) {
@@ -111,7 +146,7 @@ public class OrderService {
         paymentProducer.publishPaymentRequested(new PaymentRequestedEvent(
                 order.getId(),
                 order.getCheckoutId(),
-                order.getUserId(),
+                order.getCustomerId(),
                 order.getTotalAmount(),
                 order.getCustomerEmail(),
                 Instant.now()));
@@ -137,15 +172,15 @@ public class OrderService {
     private Order toNewOrder(OrderRequest request, String reservationId) {
         Order order = Order.builder()
                 .checkoutId(request.checkoutId())
-                .userId(request.userId())
+                .customerId(request.userId())
                 .customerName(request.customerName())
                 .customerEmail(request.customerEmail())
                 .customerPhone(request.customerPhone())
                 .shippingAddress(request.shippingAddress().toEntity())
-                .inventoryReservationId(reservationId)
                 .build();
         request.items().forEach(item ->
                 order.addItem(item.productId(), item.productName(), item.quantity(), item.unitPrice()));
+        order.markInventoryReserved(reservationId);
         return order;
     }
 }

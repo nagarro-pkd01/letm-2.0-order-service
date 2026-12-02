@@ -2,6 +2,7 @@ package com.example.order.dto;
 
 import com.example.order.entity.Order;
 import com.example.order.entity.OrderItem;
+import com.example.order.enums.CancellationReason;
 import com.example.order.enums.OrderStatus;
 import com.example.order.enums.PaymentStatus;
 import java.math.BigDecimal;
@@ -9,16 +10,17 @@ import java.time.Instant;
 import java.util.List;
 
 public record OrderResponse(
-        Long id,
+        Long orderId,
         String checkoutId,
-        String userId,
+        String customerId,
         String customerName,
         String customerEmail,
         String customerPhone,
         AddressDto shippingAddress,
         BigDecimal totalAmount,
-        OrderStatus orderStatus,
+        OrderStatus status,
         PaymentStatus paymentStatus,
+        CancellationReason cancellationReason,
         List<ItemResponse> items,
         Instant createdAt,
         Instant updatedAt) {
@@ -27,14 +29,15 @@ public record OrderResponse(
         return new OrderResponse(
                 order.getId(),
                 order.getCheckoutId(),
-                order.getUserId(),
+                order.getCustomerId(),
                 order.getCustomerName(),
                 order.getCustomerEmail(),
                 order.getCustomerPhone(),
-                AddressDto.from(order.getShippingAddress()),
+                order.getShippingAddress() == null ? null : AddressDto.from(order.getShippingAddress()),
                 order.getTotalAmount(),
                 order.getOrderStatus(),
                 order.getPaymentStatus(),
+                order.getCancellationReason(),
                 order.getItems().stream().map(ItemResponse::from).toList(),
                 order.getCreatedAt(),
                 order.getUpdatedAt());
